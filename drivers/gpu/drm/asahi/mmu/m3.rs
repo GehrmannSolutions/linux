@@ -96,7 +96,8 @@ impl Vm {
         };
         drop(handoff);
         if ret.is_err() {
-            inner.finish_failed_map(iova, size);
+            let (tlbi_start, tlbi_len) = inner.widen_tlbi_if_cont_broken(iova, size);
+            inner.finish_failed_map(tlbi_start, tlbi_len);
         } else {
             inner.tlbi_contexts_naming_root(iova, size);
         }

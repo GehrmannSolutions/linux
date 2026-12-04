@@ -990,20 +990,22 @@ impl gpuvm::DriverGpuVm for VmInner {
             self.page_table.unmap_pages(unmap_start..unmap_end)?;
         }
 
+        let (tlbi_start, tlbi_len) =
+            self.widen_tlbi_if_cont_broken(unmap_start, unmap_range as usize);
         if let Some(asid) = self.slot() {
             mem::sync();
-            self.tlbi_range(asid as u8, unmap_start, unmap_range as usize);
+            self.tlbi_range(asid as u8, tlbi_start, tlbi_len);
             mod_dev_dbg!(
                 self.dev,
                 "MMU: flush range: asid={:#x} start={:#x} len={:#x}\n",
                 asid,
-                unmap_start,
-                unmap_range,
+                tlbi_start,
+                tlbi_len,
             );
             mem::sync();
         }
 
-        self.tlbi_contexts_naming_root(unmap_start, unmap_range as usize);
+        self.tlbi_contexts_naming_root(tlbi_start, tlbi_len);
 
         // One surviving piece inherits the removed node's charge (net zero once
         // `remap_ret.unmapped_va` drops below); if both pieces survive, the second
@@ -1082,22 +1084,39 @@ impl VmInner {
                 .unmap_pages(va.addr()..(va.addr() + va.length()))?;
         }
 
+        let (tlbi_start, tlbi_len) =
+            self.widen_tlbi_if_cont_broken(va.addr(), va.length() as usize);
         if let Some(asid) = self.slot() {
             mem::sync();
-            self.tlbi_range(asid as u8, va.addr(), va.length() as usize);
+            self.tlbi_range(asid as u8, tlbi_start, tlbi_len);
             mod_dev_dbg!(
                 self.dev,
                 "MMU: flush range: asid={:#x} start={:#x} len={:#x}\n",
                 asid,
-                va.addr(),
-                va.length(),
+                tlbi_start,
+                tlbi_len,
             );
             mem::sync();
         }
 
-        self.tlbi_contexts_naming_root(va.addr(), va.length() as usize);
+        self.tlbi_contexts_naming_root(tlbi_start, tlbi_len);
 
         Ok(())
+    }
+
+    /// Widens a TLBI span to 2 MiB or 32 MiB boundaries when an unmap/reprot/discard broke a
+    /// contiguous PTE group or split an L2 block mapping.
+    pub(super) fn widen_tlbi_if_cont_broken(&mut self, start: u64, len: usize) -> (u64, usize) {
+        let mask = self.page_table.take_tlbi_widen_mask();
+        if mask == 0 || len == 0 {
+            return (start, len);
+        }
+        let aligned_start = start & !mask;
+        let end = start.saturating_add(len as u64);
+        let aligned_end = end
+            .checked_add(mask)
+            .map_or(u64::MAX & !mask, |v| v & !mask);
+        (aligned_start, aligned_end.saturating_sub(aligned_start) as usize)
     }
 
     /// A failed map has no GPUVA owner to retain its backing or remove its leaves.
@@ -1106,7 +1125,8 @@ impl VmInner {
         // Include the current segment: map_pages can fail after writing some of its leaves.
         // The checked GPUVM operation supplies an aligned range without overflow.
         let result = self.page_table.discard_partial_map(addr..addr + size);
-        self.finish_failed_map(addr, size as usize);
+        let (tlbi_start, tlbi_len) = self.widen_tlbi_if_cont_broken(addr, size as usize);
+        self.finish_failed_map(tlbi_start, tlbi_len);
         if let Err(error) = result {
             dev_err!(
                 self.dev.as_ref(),
@@ -1282,7 +1302,9 @@ impl VmInner {
         // The M4 handoff guard owns UatShared's mutex. Invalidation follows its release.
         drop(handoff);
         if result.is_err() {
-            self.finish_failed_map(node.start(), node.mapped_size);
+            let (tlbi_start, tlbi_len) =
+                self.widen_tlbi_if_cont_broken(node.start(), node.mapped_size);
+            self.finish_failed_map(tlbi_start, tlbi_len);
         } else {
             self.tlbi_contexts_naming_root(node.start(), node.mapped_size);
         }
@@ -2141,22 +2163,23 @@ impl Drop for KernelMapping {
 
         drop(upper_handoff);
 
+        let (tlbi_start, tlbi_len) = owner.widen_tlbi_if_cont_broken(self.iova(), self.size());
         if let Some(asid) = owner.slot() {
             mem::sync();
-            owner.tlbi_range(asid as u8, self.iova(), self.size());
+            owner.tlbi_range(asid as u8, tlbi_start, tlbi_len);
             mod_dev_dbg!(
                 owner.dev,
                 "MMU: flush range: asid={:#x} start={:#x} len={:#x}\n",
                 asid,
-                self.iova(),
-                self.size()
+                tlbi_start,
+                tlbi_len
             );
             mem::sync();
         }
 
         // The range returns to the VA allocator once this mapping is gone, so no context that
         // names this root may keep a stale translation for it.
-        owner.tlbi_contexts_naming_root(self.iova(), self.size());
+        owner.tlbi_contexts_naming_root(tlbi_start, tlbi_len);
         drop(_mutation);
         drop(owner);
         if let Some(private) = self.0.private.as_ref() {
@@ -3464,7 +3487,8 @@ impl Vm {
         };
         drop(handoff);
         if ret.is_err() {
-            inner.finish_failed_map(iova, size);
+            let (tlbi_start, tlbi_len) = inner.widen_tlbi_if_cont_broken(iova, size);
+            inner.finish_failed_map(tlbi_start, tlbi_len);
         } else {
             inner.tlbi_contexts_naming_root(iova, size);
         }

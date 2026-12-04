@@ -694,7 +694,9 @@ impl Vm {
                 let end = start.checked_add(range).ok_or(EOVERFLOW)?;
                 let _change = inner.mapping_mutation();
                 inner.page_table.discard_partial_map(start..end)?;
-                inner.tlbi_context_mask(start, range as usize, contexts);
+                let (tlbi_start, tlbi_len) =
+                    inner.widen_tlbi_if_cont_broken(start, range as usize);
+                inner.tlbi_context_mask(tlbi_start, tlbi_len, contexts);
                 Ok(())
             });
             if let Err(error) = invalidated {
@@ -793,7 +795,9 @@ impl Vm {
                     let end = start.checked_add(range).ok_or(EOVERFLOW)?;
                     let _change = inner.mapping_mutation();
                     inner.page_table.discard_partial_map(start..end)?;
-                    inner.tlbi_context_mask(start, range as usize, contexts);
+                    let (tlbi_start, tlbi_len) =
+                        inner.widen_tlbi_if_cont_broken(start, range as usize);
+                    inner.tlbi_context_mask(tlbi_start, tlbi_len, contexts);
                     Ok(())
                 })?;
                 {
@@ -874,7 +878,9 @@ impl Vm {
                 let end = map.addr.checked_add(map.range).ok_or(EOVERFLOW)?;
                 let _mutation = inner.mapping_mutation();
                 inner.page_table.discard_partial_map(map.addr..end)?;
-                inner.tlbi_contexts_naming_root(map.addr, map.range as usize);
+                let (tlbi_start, tlbi_len) =
+                    inner.widen_tlbi_if_cont_broken(map.addr, map.range as usize);
+                inner.tlbi_contexts_naming_root(tlbi_start, tlbi_len);
                 let prot = map.inner.prot.ok_or(EINVAL)?;
                 if super::is_sparse_tile(map.flags) {
                     // A tile fill has no GEM pages to restore: reinstall it.
@@ -937,7 +943,9 @@ impl Vm {
                 let end = map.addr.checked_add(map.range).ok_or(EOVERFLOW)?;
                 let _mutation = inner.mapping_mutation();
                 inner.page_table.discard_partial_map(map.addr..end)?;
-                inner.tlbi_contexts_naming_root(map.addr, map.range as usize);
+                let (tlbi_start, tlbi_len) =
+                    inner.widen_tlbi_if_cont_broken(map.addr, map.range as usize);
+                inner.tlbi_contexts_naming_root(tlbi_start, tlbi_len);
                 return Err(error);
             }
         }

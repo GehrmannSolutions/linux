@@ -10,6 +10,7 @@ use core::fmt::Debug;
 use core::mem::size_of;
 use core::ops::Range;
 use core::sync::atomic::{
+    AtomicU32,
     AtomicU64,
     AtomicUsize,
     Ordering, //
@@ -34,6 +35,66 @@ pub(crate) const UAT_PGBIT: usize = 14;
 pub(crate) const UAT_PGSZ: usize = 1 << UAT_PGBIT;
 /// UAT page offset mask.
 pub(crate) const UAT_PGMSK: usize = UAT_PGSZ - 1;
+
+/// ARM64 16 KiB granule Contiguous bit (bit 52): 128 contiguous L3 PTEs = 2 MiB.
+const UAT_CONT_NPTE: usize = 128;
+pub(crate) const UAT_CONT_SIZE: u64 = (UAT_CONT_NPTE * UAT_PGSZ) as u64;
+pub(crate) const UAT_CONT_MASK: u64 = UAT_CONT_SIZE - 1;
+const UAT_CONT_BIT: u64 = 1u64 << 52;
+
+/// ARM64 16 KiB granule Level-2 Block descriptor (bits[1:0] = 1): 32 MiB direct leaf.
+const PTE_TYPE_BLOCK: u64 = 1;
+const UAT_L2_SHIFT: usize = UAT_PGBIT + UAT_LVBIT; // 25 (32 MiB)
+pub(crate) const UAT_L2_SIZE: u64 = 1u64 << UAT_L2_SHIFT;
+pub(crate) const UAT_L2_MASK: u64 = UAT_L2_SIZE - 1;
+
+static UAT_CONT_PTE_ENABLE: AtomicU32 = AtomicU32::new(0);
+static UAT_CONT_BLOCKS: AtomicU32 = AtomicU32::new(0);
+static UAT_L2_BLOCK_ENABLE: AtomicU32 = AtomicU32::new(0);
+static UAT_L2_BLOCKS: AtomicU32 = AtomicU32::new(0);
+
+#[inline(always)]
+fn uat_cont_enabled() -> bool {
+    UAT_CONT_PTE_ENABLE.load(Ordering::Relaxed) != 0
+}
+
+#[inline(always)]
+fn uat_l2_block_enabled() -> bool {
+    UAT_L2_BLOCK_ENABLE.load(Ordering::Relaxed) != 0
+}
+
+macro_rules! uat_uint_param {
+    ($static:ident, $name:literal, $perm:expr, $target:ident) => {
+        #[link_section = "__param"]
+        #[used(compiler)]
+        static $static: kernel::module_param::KernelParam =
+            kernel::module_param::KernelParam::new(kernel::bindings::kernel_param {
+                name: kernel::str::as_char_ptr_in_const_context(if cfg!(MODULE) {
+                    kernel::c_str!($name)
+                } else {
+                    kernel::c_str!(concat!("aurora.", $name))
+                }),
+                #[cfg(MODULE)]
+                mod_: &raw mut kernel::bindings::__this_module,
+                #[cfg(not(MODULE))]
+                mod_: core::ptr::null_mut(),
+                // SAFETY: exported vmlinux ops; they access `arg` as an unsigned int under the
+                // param lock.
+                ops: unsafe { core::ptr::from_ref(&kernel::bindings::param_ops_uint) },
+                perm: $perm,
+                level: -1,
+                flags: 0,
+                __bindgen_anon_1: kernel::bindings::kernel_param__bindgen_ty_1 {
+                    arg: core::ptr::from_ref(&$target).cast_mut().cast(),
+                },
+            });
+    };
+}
+
+uat_uint_param!(UAT_L2_BLOCK_PARAM, "uat_l2_block", 0o644, UAT_L2_BLOCK_ENABLE);
+uat_uint_param!(UAT_L2_BLOCKS_PARAM, "uat_l2_blocks", 0o444, UAT_L2_BLOCKS);
+uat_uint_param!(UAT_CONT_PTE_PARAM, "uat_cont_pte", 0o644, UAT_CONT_PTE_ENABLE);
+uat_uint_param!(UAT_CONT_BLOCKS_PARAM, "uat_cont_blocks", 0o444, UAT_CONT_BLOCKS);
 
 type Pte = AtomicU64;
 
@@ -475,6 +536,13 @@ pub(crate) struct UatPageTable {
     tables: usize,
     /// The client these tables are charged to ([`Self::charge_to`]).
     charge: Option<crate::memacct::Usage>,
+    /// Alignment mask to widen the next TLBI to when a partial unmap, reprot, or discard broke
+    /// a 2 MiB contiguous PTE group (`UAT_CONT_MASK`) or split a 32 MiB L2 block (`UAT_L2_MASK`).
+    tlbi_widen_mask: u64,
+    /// Whether any 2 MiB contiguous PTE group has been written in this page table.
+    has_cont: bool,
+    /// Number of live 32 MiB Level-2 block descriptors currently installed in this page table.
+    l2_blocks: usize,
 }
 
 impl UatPageTable {
@@ -495,6 +563,9 @@ impl UatPageTable {
             clean_poc: false,
             tables: 0,
             charge: None,
+            tlbi_widen_mask: 0,
+            has_cont: false,
+            l2_blocks: 0,
         })
     }
 
@@ -579,6 +650,9 @@ impl UatPageTable {
             clean_poc: false,
             tables: 0,
             charge: None,
+            tlbi_widen_mask: 0,
+            has_cont: false,
+            l2_blocks: 0,
         })
     }
 
@@ -799,6 +873,25 @@ impl UatPageTable {
                                 }
                             }
                             Ok(Some(child))
+                        } else if upte_val & PTE_TYPE_BITS == PTE_TYPE_BLOCK {
+                            if alloc {
+                                pr_err!(
+                                    "UATPageTable::with_pages: L2 block PTE {:#x} at iova {:#x} level {} collides with L3 allocation\n",
+                                    upte_val,
+                                    iova,
+                                    level + 1
+                                );
+                                Err(EBUSY)
+                            } else {
+                                if free {
+                                    pr_err!(
+                                        "UATPageTable::drop: Leaked L2 block at IOVA {:#x} (PTE: {:#x})\n",
+                                        iova,
+                                        upte_val
+                                    );
+                                }
+                                Ok(None)
+                            }
                         } else if upte_val == 0 || (!alloc && !free) {
                             mod_pr_debug!("UATPageTable::with_pages: no level {}\n", level);
                             Ok(None)
@@ -971,6 +1064,44 @@ impl UatPageTable {
         if range.is_empty() || (range.start | range.end) & UAT_PGMSK as u64 != 0 {
             return Ok(false);
         }
+        if self.ttb_owned && self.l2_blocks != 0 {
+            let mut slot = range.start & !UAT_L2_MASK;
+            while slot < range.end {
+                let slot_end = slot.saturating_add(UAT_L2_SIZE);
+                let sub_start = range.start.max(slot);
+                let sub_end = range.end.min(slot_end);
+                if let Some((l2_phys, l2_idx)) = self.l2_entry_addr(slot, Missing::Skip)? {
+                    let val = self.read_l2_entry(l2_phys, l2_idx)?;
+                    if val & PTE_TYPE_BITS == PTE_TYPE_BLOCK {
+                        if !Prot::from_pte(val).allows_gpu(read, write) {
+                            return Ok(false);
+                        }
+                        slot = match slot.checked_add(UAT_L2_SIZE) {
+                            Some(v) => v,
+                            None => break,
+                        };
+                        continue;
+                    }
+                }
+                if !self.covers_range_l3(sub_start..sub_end, read, write)? {
+                    return Ok(false);
+                }
+                slot = match slot.checked_add(UAT_L2_SIZE) {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+            return Ok(true);
+        }
+        self.covers_range_l3(range, read, write)
+    }
+
+    fn covers_range_l3(
+        &mut self,
+        range: Range<u64>,
+        read: bool,
+        write: bool,
+    ) -> Result<bool> {
         let expected = (range.end - range.start) >> UAT_PGBIT;
         let mut visited = 0u64;
         let mut permitted = true;
@@ -1011,6 +1142,42 @@ impl UatPageTable {
         if out.len() != pages {
             return Err(EINVAL);
         }
+        if self.ttb_owned && self.l2_blocks != 0 {
+            let mut slot = iova_range.start & !UAT_L2_MASK;
+            while slot < iova_range.end {
+                let slot_end = slot.saturating_add(UAT_L2_SIZE);
+                let sub_start = iova_range.start.max(slot);
+                let sub_end = iova_range.end.min(slot_end);
+                let sub_idx = ((sub_start - iova_range.start) >> UAT_PGBIT) as usize;
+                let sub_pages = ((sub_end - sub_start) >> UAT_PGBIT) as usize;
+                let sub_out = out.get_mut(sub_idx..sub_idx + sub_pages).ok_or(EINVAL)?;
+                if let Some((l2_phys, l2_idx)) = self.l2_entry_addr(slot, Missing::Skip)? {
+                    let val = self.read_l2_entry(l2_phys, l2_idx)?;
+                    if val & PTE_TYPE_BITS == PTE_TYPE_BLOCK {
+                        let base = val & self.oas_mask & !UAT_L2_MASK;
+                        let start_off = sub_start - slot;
+                        for (k, out_slot) in sub_out.iter_mut().enumerate() {
+                            *out_slot = base | (start_off + (k * UAT_PGSZ) as u64);
+                        }
+                        slot = match slot.checked_add(UAT_L2_SIZE) {
+                            Some(v) => v,
+                            None => break,
+                        };
+                        continue;
+                    }
+                }
+                self.translate_pages_l3(sub_start..sub_end, sub_out)?;
+                slot = match slot.checked_add(UAT_L2_SIZE) {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+            return Ok(());
+        }
+        self.translate_pages_l3(iova_range, out)
+    }
+
+    fn translate_pages_l3(&mut self, iova_range: Range<u64>, out: &mut [u64]) -> Result {
         let first = iova_range.start & self.ias_mask;
         let oas_mask = self.oas_mask;
         out.fill(u64::MAX);
@@ -1037,6 +1204,17 @@ impl UatPageTable {
     pub(crate) fn leaf_entry(&mut self, iova: u64) -> Result<u64> {
         if iova & UAT_PGMSK as u64 != 0 {
             return Err(EINVAL);
+        }
+        if self.ttb_owned && self.l2_blocks != 0 {
+            if let Some((l2_phys, l2_idx)) = self.l2_entry_addr(iova, Missing::Skip)? {
+                let l2_val = self.read_l2_entry(l2_phys, l2_idx)?;
+                if l2_val & PTE_TYPE_BITS == PTE_TYPE_BLOCK {
+                    let base = l2_val & self.oas_mask & !UAT_L2_MASK;
+                    let attrs = l2_val & !(self.oas_mask & !(UAT_PGMSK as u64)) & !PTE_TYPE_BITS;
+                    let page_phys = base | (iova & UAT_L2_MASK & !(UAT_PGMSK as u64));
+                    return Ok(page_phys | attrs | PTE_TYPE_LEAF_TABLE);
+                }
+            }
         }
         let end = iova.checked_add(UAT_PGSZ as u64).ok_or(EINVAL)?;
         let mut value = 0;
@@ -1077,6 +1255,20 @@ impl UatPageTable {
         if range.is_empty() || (range.start | range.end) & UAT_PGMSK as u64 != 0 {
             return Err(EINVAL);
         }
+        if self.ttb_owned && self.l2_blocks != 0 {
+            let mut slot = range.start & !UAT_L2_MASK;
+            while slot < range.end {
+                if let Some((l2_phys, l2_idx)) = self.l2_entry_addr(slot, Missing::Skip)? {
+                    if self.read_l2_entry(l2_phys, l2_idx)? & PTE_TYPE_BITS == PTE_TYPE_BLOCK {
+                        return Err(EBUSY);
+                    }
+                }
+                slot = match slot.checked_add(UAT_L2_SIZE) {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+        }
         self.with_pages(range.clone(), Missing::Skip, false, |_, ptes| {
             if ptes.iter().any(|pte| pte.load(Ordering::Acquire) != 0) {
                 return Err(EBUSY);
@@ -1105,10 +1297,256 @@ impl UatPageTable {
         }
     }
 
+    /// Returns and clears the alignment mask (`0`, `UAT_CONT_MASK`, or `UAT_L2_MASK`) by which
+    /// the caller must widen its TLBI after a partial unmap, reprot, or discard broke a 2 MiB
+    /// contiguous PTE group or split a 32 MiB L2 block.
+    pub(crate) fn take_tlbi_widen_mask(&mut self) -> u64 {
+        core::mem::replace(&mut self.tlbi_widen_mask, 0)
+    }
+
+    fn clear_cont_block(&mut self, block_iova: u64) -> Result {
+        let mut broken = false;
+        let end = block_iova.checked_add(UAT_CONT_SIZE).ok_or(EINVAL)?;
+        self.walk(block_iova..end, Missing::Skip, false, true, |_, ptes| {
+            for pte in ptes {
+                let ptev = pte.load(Ordering::Relaxed);
+                if ptev & UAT_CONT_BIT != 0 {
+                    pte.store(ptev & !UAT_CONT_BIT, Ordering::Relaxed);
+                    broken = true;
+                }
+            }
+            Ok(())
+        })?;
+        if broken {
+            self.tlbi_widen_mask |= UAT_CONT_MASK;
+        }
+        Ok(())
+    }
+
+    fn clear_cont_straddling(&mut self, iova_range: Range<u64>) -> Result {
+        if !self.ttb_owned || !self.has_cont || iova_range.is_empty() {
+            return Ok(());
+        }
+        if iova_range.start & UAT_CONT_MASK != 0 {
+            let blk = iova_range.start & !UAT_CONT_MASK;
+            self.clear_cont_block(blk)?;
+        }
+        if iova_range.end & UAT_CONT_MASK != 0 {
+            let blk = iova_range.end & !UAT_CONT_MASK;
+            if iova_range.start & UAT_CONT_MASK == 0
+                || blk != (iova_range.start & !UAT_CONT_MASK)
+            {
+                self.clear_cont_block(blk)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn l2_entry_addr(
+        &mut self,
+        iova: u64,
+        missing: Missing,
+    ) -> Result<Option<(PhysicalAddr, usize)>> {
+        let masked = iova & self.ias_mask;
+        let l1_idx = ((masked >> (UAT_PGBIT + 2 * UAT_LVBIT)) & UAT_LVMSK) as usize;
+        let l2_idx = ((masked >> UAT_L2_SHIFT) & UAT_LVMSK) as usize;
+        let clean = self.cleans_poc();
+        let alloc = missing != Missing::Skip;
+        let oas_mask = self.oas_mask;
+        let reserved = self.reserved.clone();
+        let firmware_tree = reserved.as_deref();
+        let driver_tables = &mut self.driver_tables;
+        let table_count = &mut self.tables;
+        let charge = &mut self.charge;
+        let mut allocated = false;
+        let entry = |p: *mut u8| -> Result<Option<PhysicalAddr>> {
+            // SAFETY: with_table() ensures the pointer is valid and aligned for Pte.
+            let upte = unsafe { &*(p.cast_const().cast::<Pte>()) };
+            let mut val = upte.load(Ordering::Relaxed);
+            if val == 0 && alloc {
+                let gfp = if charge.is_some() {
+                    GFP_KERNEL_ACCOUNT
+                } else {
+                    GFP_KERNEL
+                };
+                let pt_page = Page::alloc_page(gfp | __GFP_ZERO)?;
+                if clean {
+                    pt_page.with_pointer_into_page(0, UAT_PGSZ, |q| {
+                        clean_poc(q, UAT_PGSZ);
+                        Ok(())
+                    })?;
+                }
+                if let Some(tables) = driver_tables.as_mut() {
+                    tables.reserve(1, GFP_KERNEL)?;
+                }
+                if let Some(charge) = charge.as_mut() {
+                    if missing == Missing::Commit {
+                        charge.add(UAT_PGSZ as u64);
+                    } else {
+                        charge.try_add(UAT_PGSZ as u64)?;
+                    }
+                }
+                if let Some(tables) = driver_tables.as_mut() {
+                    let _ = tables.push_within_capacity(pt_page.phys());
+                }
+                let pt_paddr = Page::into_phys(pt_page);
+                *table_count += 1;
+                val = pt_paddr | PTE_TYPE_LEAF_TABLE;
+                crate::mem::sync();
+                upte.store(val, Ordering::Relaxed);
+                if clean {
+                    clean_poc(p, PTE_SIZE);
+                }
+                allocated = true;
+            }
+            if val & PTE_TYPE_BITS == PTE_TYPE_LEAF_TABLE {
+                let child = val & oas_mask & !(UAT_PGMSK as u64);
+                if let (Some(firmware_tree), Some(tables)) =
+                    (firmware_tree, driver_tables.as_ref())
+                {
+                    if !firmware_tree.contains(child) && !tables.contains(&child) {
+                        return Err(EIO);
+                    }
+                }
+                Ok(Some(child))
+            } else {
+                Ok(None)
+            }
+        };
+        // SAFETY: `self.ttb` is the live root page of this page table.
+        let l2_phys = unsafe {
+            with_table(
+                firmware_tree,
+                self.ttb,
+                l1_idx * PTE_SIZE,
+                PTE_SIZE,
+                entry,
+            )
+        }?;
+        if allocated && clean {
+            poc_barrier();
+        }
+        Ok(l2_phys.map(|p| (p, l2_idx)))
+    }
+
+    fn read_l2_entry(&self, l2_phys: PhysicalAddr, l2_idx: usize) -> Result<u64> {
+        let read = |p: *mut u8| -> Result<u64> {
+            // SAFETY: with_table() bounds access to one aligned Pte.
+            Ok(unsafe { &*(p.cast_const().cast::<Pte>()) }.load(Ordering::Relaxed))
+        };
+        // SAFETY: l2_phys is a live L2 page table page owned by this table.
+        unsafe {
+            with_table(
+                self.reserved.as_deref(),
+                l2_phys,
+                l2_idx * PTE_SIZE,
+                PTE_SIZE,
+                read,
+            )
+        }
+    }
+
+    fn write_l2_entry(&self, l2_phys: PhysicalAddr, l2_idx: usize, val: u64) -> Result {
+        let clean = self.cleans_poc();
+        let write = |p: *mut u8| -> Result {
+            // SAFETY: with_table() bounds access to one aligned Pte.
+            unsafe { &*(p.cast_const().cast::<Pte>()) }.store(val, Ordering::Relaxed);
+            if clean {
+                clean_poc(p, PTE_SIZE);
+            }
+            Ok(())
+        };
+        // SAFETY: l2_phys is a live L2 page table page owned by this table.
+        unsafe {
+            with_table(
+                self.reserved.as_deref(),
+                l2_phys,
+                l2_idx * PTE_SIZE,
+                PTE_SIZE,
+                write,
+            )
+        }?;
+        if clean {
+            poc_barrier();
+        }
+        Ok(())
+    }
+
+    fn try_map_l2_block(&mut self, iova: u64, phys: PhysicalAddr, prot: Prot) -> Result<bool> {
+        let Some((l2_phys, l2_idx)) = self.l2_entry_addr(iova, Missing::Admit)? else {
+            return Ok(false);
+        };
+        let cur = self.read_l2_entry(l2_phys, l2_idx)?;
+        if cur == 0 {
+            let entry = phys | prot.as_pte() | UAT_NON_GLOBAL | PTE_TYPE_BLOCK;
+            self.write_l2_entry(l2_phys, l2_idx, entry)?;
+            self.l2_blocks += 1;
+            UAT_L2_BLOCKS.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        } else if cur & PTE_TYPE_BITS == PTE_TYPE_BLOCK {
+            pr_err!(
+                "UATPageTable::map_segments: L2 block at IOVA {:#x} already mapped ({:#x})\n",
+                iova,
+                cur
+            );
+            Err(EBUSY)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn split_l2_block(&mut self, l2_phys: PhysicalAddr, l2_idx: usize, block_pte: u64) -> Result {
+        let clean = self.cleans_poc();
+        let gfp = if self.charge.is_some() {
+            GFP_KERNEL_ACCOUNT
+        } else {
+            GFP_KERNEL
+        };
+        let pt_page = Page::alloc_page(gfp | __GFP_ZERO)?;
+        let base_phys = block_pte & self.oas_mask & !UAT_L2_MASK;
+        let leaf_attrs = (block_pte
+            & !(self.oas_mask & !(UAT_PGMSK as u64))
+            & !PTE_TYPE_BITS
+            & !UAT_CONT_BIT)
+            | PTE_TYPE_LEAF_TABLE;
+        pt_page.with_pointer_into_page(0, UAT_PGSZ, |p| {
+            // SAFETY: with_pointer_into_page() bounds the full UAT_PGSZ page, naturally aligned
+            // for UAT_NPTE atomic 64-bit PTEs.
+            let ptes =
+                unsafe { core::slice::from_raw_parts(p.cast_const().cast::<Pte>(), UAT_NPTE) };
+            for (k, pte) in ptes.iter().enumerate() {
+                let page_phys = base_phys + (k * UAT_PGSZ) as u64;
+                pte.store(page_phys | leaf_attrs, Ordering::Relaxed);
+            }
+            if clean {
+                clean_poc(p, UAT_PGSZ);
+            }
+            Ok(())
+        })?;
+        if let Some(tables) = self.driver_tables.as_mut() {
+            tables.reserve(1, GFP_KERNEL)?;
+        }
+        // Splitting occurs during unmap/discard/reprot and must not fail on client limits
+        // (Missing::Commit).
+        if let Some(charge) = self.charge.as_mut() {
+            charge.add(UAT_PGSZ as u64);
+        }
+        if let Some(tables) = self.driver_tables.as_mut() {
+            let _ = tables.push_within_capacity(pt_page.phys());
+        }
+        let l3_phys = Page::into_phys(pt_page);
+        self.tables += 1;
+        crate::mem::sync();
+        self.write_l2_entry(l2_phys, l2_idx, l3_phys | PTE_TYPE_LEAF_TABLE)?;
+        self.l2_blocks = self.l2_blocks.saturating_sub(1);
+        self.tlbi_widen_mask |= UAT_L2_MASK;
+        Ok(())
+    }
+
     pub(crate) fn map_pages(
         &mut self,
         iova_range: Range<u64>,
-        mut phys: PhysicalAddr,
+        phys: PhysicalAddr,
         prot: Prot,
         one_page: bool,
     ) -> Result {
@@ -1122,11 +1560,36 @@ impl UatPageTable {
             pr_err!("UATPageTable::map_pages: phys not aligned: {:#x?}\n", phys);
             return Err(EINVAL);
         }
+        if (iova_range.start | iova_range.end) & (UAT_PGMSK as u64) != 0 {
+            pr_err!(
+                "UATPageTable::map_pages: iova range not aligned: {:#x?}\n",
+                iova_range
+            );
+            return Err(EINVAL);
+        }
+        if iova_range.is_empty() {
+            return Ok(());
+        }
+        let len = if one_page {
+            UAT_PGSZ
+        } else {
+            usize::try_from(iova_range.end - iova_range.start).map_err(|_| EINVAL)?
+        };
+        self.map_segments(iova_range, core::iter::once((phys, len)), 0, prot, one_page)
+    }
 
-        let pte_bits = self.pte_bits();
-        let prot = self.stored(prot);
+    fn map_segments_l3<I: Iterator<Item = (PhysicalAddr, usize)>>(
+        &mut self,
+        iova_range: Range<u64>,
+        cursor: &mut SegmentCursor<I>,
+        prot: Prot,
+        one_page: bool,
+    ) -> Result {
+        let prot_bits = prot.as_pte() | self.pte_bits();
+        let allow_cont = self.ttb_owned && !one_page && uat_cont_enabled();
+        let mut mapped_cont = false;
 
-        self.walk(iova_range, Missing::Admit, false, true, |iova, ptes| {
+        let result = self.walk(iova_range, Missing::Admit, false, true, |iova, ptes| {
             for (idx, pte) in ptes.iter().enumerate() {
                 let ptev = pte.load(Ordering::Relaxed);
                 if ptev != 0 {
@@ -1134,19 +1597,45 @@ impl UatPageTable {
                     // check their whole range first (`ensure_unmapped`), so this is reached
                     // only by a collision they missed.
                     pr_err!(
-                        "UATPageTable::map_pages: Page at IOVA {:#x} is mapped (PTE: {:#x})\n",
+                        "UATPageTable::map_segments: Page at IOVA {:#x} is mapped (PTE: {:#x})\n",
                         iova + (idx * UAT_PGSZ) as u64,
                         ptev
                     );
                     return Err(EBUSY);
                 }
-                pte.store(phys | prot.as_pte() | pte_bits, Ordering::Relaxed);
-                if !one_page {
-                    phys += UAT_PGSZ as PhysicalAddr;
+            }
+            let mut idx = 0usize;
+            while idx < ptes.len() {
+                let cur_iova = iova + (idx * UAT_PGSZ) as u64;
+                if allow_cont
+                    && (cur_iova & UAT_CONT_MASK) == 0
+                    && idx + UAT_CONT_NPTE <= ptes.len()
+                {
+                    if let Some(mut phys) =
+                        cursor.peek_contiguous(cur_iova, UAT_CONT_SIZE as usize)?
+                    {
+                        let base_bits = prot_bits | UAT_CONT_BIT;
+                        for pte in &ptes[idx..idx + UAT_CONT_NPTE] {
+                            pte.store(phys | base_bits, Ordering::Relaxed);
+                            phys += UAT_PGSZ as PhysicalAddr;
+                        }
+                        cursor.advance(UAT_CONT_SIZE as usize);
+                        mapped_cont = true;
+                        UAT_CONT_BLOCKS.fetch_add(1, Ordering::Relaxed);
+                        idx += UAT_CONT_NPTE;
+                        continue;
+                    }
                 }
+                let phys = cursor.next_page(cur_iova)?;
+                ptes[idx].store(phys | prot_bits, Ordering::Relaxed);
+                idx += 1;
             }
             Ok(())
-        })
+        });
+        if mapped_cont {
+            self.has_cont = true;
+        }
+        result
     }
 
     /// Maps a scatterlist of contiguous `(phys, len)` segments into `iova_range` in a single
@@ -1163,7 +1652,8 @@ impl UatPageTable {
         if iova_range.is_empty() {
             return Ok(());
         }
-        if (iova_range.start | iova_range.end) & (UAT_PGMSK as u64) != 0 || offset & UAT_PGMSK != 0 {
+        if (iova_range.start | iova_range.end) & (UAT_PGMSK as u64) != 0 || offset & UAT_PGMSK != 0
+        {
             pr_err!(
                 "UATPageTable::map_segments: range {:#x?} or offset {:#x} not page-aligned\n",
                 iova_range,
@@ -1172,28 +1662,31 @@ impl UatPageTable {
             return Err(EINVAL);
         }
 
-        let prot_bits = self.stored(prot).as_pte() | self.pte_bits();
+        let prot = self.stored(prot);
         let mut cursor = SegmentCursor::new(segments, offset, one_page)?;
 
-        self.walk(iova_range, Missing::Admit, false, true, |iova, ptes| {
-            for (idx, pte) in ptes.iter().enumerate() {
-                let phys = cursor.next_page(iova + (idx * UAT_PGSZ) as u64)?;
-                let ptev = pte.load(Ordering::Relaxed);
-                if ptev != 0 {
-                    // Never replace a live leaf: it belongs to another mapping. The callers
-                    // check their whole range first (`ensure_unmapped`), so this is reached
-                    // only by a collision they missed.
-                    pr_err!(
-                        "UATPageTable::map_segments: Page at IOVA {:#x} is mapped (PTE: {:#x})\n",
-                        iova + (idx * UAT_PGSZ) as u64,
-                        ptev
-                    );
-                    return Err(EBUSY);
+        if self.ttb_owned && !one_page && uat_l2_block_enabled() {
+            let mut cur = iova_range.start;
+            let end = iova_range.end;
+            while cur < end {
+                if (cur & UAT_L2_MASK) == 0 && end - cur >= UAT_L2_SIZE {
+                    if let Some(phys) = cursor.peek_contiguous(cur, UAT_L2_SIZE as usize)? {
+                        if self.try_map_l2_block(cur, phys, prot)? {
+                            cursor.advance(UAT_L2_SIZE as usize);
+                            cur += UAT_L2_SIZE;
+                            continue;
+                        }
+                    }
                 }
-                pte.store(phys | prot_bits, Ordering::Relaxed);
+                let next_l2 = (cur & !UAT_L2_MASK).saturating_add(UAT_L2_SIZE);
+                let chunk_end = next_l2.min(end);
+                self.map_segments_l3(cur..chunk_end, &mut cursor, prot, false)?;
+                cur = chunk_end;
             }
-            Ok(())
-        })
+            return Ok(());
+        }
+
+        self.map_segments_l3(iova_range, &mut cursor, prot, one_page)
     }
 
     /// Refuses with `EBUSY`, writing nothing, when any leaf of `iova_range` is live.
@@ -1203,6 +1696,26 @@ impl UatPageTable {
     /// store: its failure path clears the whole range it asked for, which would otherwise
     /// also clear the other mapping's leaves.
     pub(crate) fn ensure_unmapped(&mut self, iova_range: Range<u64>) -> Result {
+        if self.ttb_owned && self.l2_blocks != 0 && !iova_range.is_empty() {
+            let mut slot = iova_range.start & !UAT_L2_MASK;
+            while slot < iova_range.end {
+                if let Some((l2_phys, l2_idx)) = self.l2_entry_addr(slot, Missing::Skip)? {
+                    let val = self.read_l2_entry(l2_phys, l2_idx)?;
+                    if val & PTE_TYPE_BITS == PTE_TYPE_BLOCK {
+                        pr_err!(
+                            "UATPageTable::ensure_unmapped: L2 block at IOVA {:#x} is mapped (PTE: {:#x})\n",
+                            slot,
+                            val
+                        );
+                        return Err(EBUSY);
+                    }
+                }
+                slot = match slot.checked_add(UAT_L2_SIZE) {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+        }
         self.walk(iova_range, Missing::Skip, false, false, |iova, ptes| {
             match ptes.iter().position(|pte| pte.load(Ordering::Relaxed) != 0) {
                 Some(idx) => {
@@ -1218,14 +1731,10 @@ impl UatPageTable {
         })
     }
 
-    pub(crate) fn reprot_pages(&mut self, iova_range: Range<u64>, prot: Prot) -> Result {
-        mod_pr_debug!(
-            "UATPageTable::reprot_pages: {:#x?} {:?}\n",
-            iova_range,
-            prot
-        );
-        let prot = self.stored(prot);
-        self.walk(iova_range, Missing::Admit, false, true, |iova, ptes| {
+    fn reprot_pages_l3(&mut self, iova_range: Range<u64>, prot: Prot) -> Result {
+        self.clear_cont_straddling(iova_range.clone())?;
+        let mut cleared_cont = false;
+        let result = self.walk(iova_range, Missing::Admit, false, true, |iova, ptes| {
             for (idx, pte) in ptes.iter().enumerate() {
                 let ptev = pte.load(Ordering::Relaxed);
                 if ptev & PTE_TYPE_BITS != PTE_TYPE_LEAF_TABLE {
@@ -1236,17 +1745,73 @@ impl UatPageTable {
                     );
                     continue;
                 }
+                if ptev & UAT_CONT_BIT != 0 {
+                    cleared_cont = true;
+                }
                 pte.store((ptev & !UAT_PROT_BITS) | prot.as_pte(), Ordering::Relaxed);
             }
             Ok(())
-        })
+        });
+        if cleared_cont {
+            self.tlbi_widen_mask |= UAT_CONT_MASK;
+        }
+        result
     }
 
-    pub(crate) fn unmap_pages(&mut self, iova_range: Range<u64>) -> Result {
-        mod_pr_debug!("UATPageTable::unmap_pages: {:#x?}\n", iova_range);
+    pub(crate) fn reprot_pages(&mut self, iova_range: Range<u64>, prot: Prot) -> Result {
+        mod_pr_debug!(
+            "UATPageTable::reprot_pages: {:#x?} {:?}\n",
+            iova_range,
+            prot
+        );
+        if iova_range.is_empty() {
+            return Ok(());
+        }
+        if (iova_range.start | iova_range.end) & (UAT_PGMSK as u64) != 0 {
+            return Err(EINVAL);
+        }
+        let prot = self.stored(prot);
+        if self.ttb_owned && self.l2_blocks != 0 {
+            let mut slot = iova_range.start & !UAT_L2_MASK;
+            while slot < iova_range.end {
+                let slot_end = slot.saturating_add(UAT_L2_SIZE);
+                let sub_start = iova_range.start.max(slot);
+                let sub_end = iova_range.end.min(slot_end);
+                let mut done_l2 = false;
+                if let Some((l2_phys, l2_idx)) = self.l2_entry_addr(slot, Missing::Skip)? {
+                    let val = self.read_l2_entry(l2_phys, l2_idx)?;
+                    if val & PTE_TYPE_BITS == PTE_TYPE_BLOCK {
+                        if sub_start == slot && sub_end == slot_end {
+                            self.write_l2_entry(
+                                l2_phys,
+                                l2_idx,
+                                (val & !UAT_PROT_BITS) | prot.as_pte(),
+                            )?;
+                            self.tlbi_widen_mask |= UAT_L2_MASK;
+                            done_l2 = true;
+                        } else {
+                            self.split_l2_block(l2_phys, l2_idx, val)?;
+                        }
+                    }
+                }
+                if !done_l2 {
+                    self.reprot_pages_l3(sub_start..sub_end, prot)?;
+                }
+                slot = match slot.checked_add(UAT_L2_SIZE) {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+            return Ok(());
+        }
+        self.reprot_pages_l3(iova_range, prot)
+    }
+
+    fn unmap_l3(&mut self, iova_range: Range<u64>, discard: bool) -> Result {
+        self.clear_cont_straddling(iova_range.clone())?;
         self.walk(iova_range, Missing::Skip, false, true, |iova, ptes| {
             for (idx, pte) in ptes.iter().enumerate() {
-                if pte.load(Ordering::Relaxed) & PTE_TYPE_LEAF_TABLE == 0 {
+                if !discard && pte.load(Ordering::Relaxed) & PTE_TYPE_LEAF_TABLE == 0 {
                     pr_err!(
                         "UATPageTable::unmap_pages: Page at IOVA {:#x} already unmapped\n",
                         iova + (idx * UAT_PGSZ) as u64
@@ -1258,15 +1823,58 @@ impl UatPageTable {
         })
     }
 
+    fn unmap_range_with_l2(&mut self, iova_range: Range<u64>, discard: bool) -> Result {
+        if iova_range.is_empty() {
+            return Ok(());
+        }
+        if (iova_range.start | iova_range.end) & (UAT_PGMSK as u64) != 0 {
+            pr_err!(
+                "UATPageTable::unmap_pages: iova range not aligned: {:#x?}\n",
+                iova_range
+            );
+            return Err(EINVAL);
+        }
+        if self.ttb_owned && self.l2_blocks != 0 {
+            let mut slot = iova_range.start & !UAT_L2_MASK;
+            while slot < iova_range.end {
+                let slot_end = slot.saturating_add(UAT_L2_SIZE);
+                let sub_start = iova_range.start.max(slot);
+                let sub_end = iova_range.end.min(slot_end);
+                let mut done_l2 = false;
+                if let Some((l2_phys, l2_idx)) = self.l2_entry_addr(slot, Missing::Skip)? {
+                    let val = self.read_l2_entry(l2_phys, l2_idx)?;
+                    if val & PTE_TYPE_BITS == PTE_TYPE_BLOCK {
+                        if sub_start == slot && sub_end == slot_end {
+                            self.write_l2_entry(l2_phys, l2_idx, 0)?;
+                            self.l2_blocks = self.l2_blocks.saturating_sub(1);
+                            done_l2 = true;
+                        } else {
+                            self.split_l2_block(l2_phys, l2_idx, val)?;
+                        }
+                    }
+                }
+                if !done_l2 {
+                    self.unmap_l3(sub_start..sub_end, discard)?;
+                }
+                slot = match slot.checked_add(UAT_L2_SIZE) {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+            return Ok(());
+        }
+        self.unmap_l3(iova_range, discard)
+    }
+
+    pub(crate) fn unmap_pages(&mut self, iova_range: Range<u64>) -> Result {
+        mod_pr_debug!("UATPageTable::unmap_pages: {:#x?}\n", iova_range);
+        self.unmap_range_with_l2(iova_range, false)
+    }
+
     /// Discards an aligned map operation that failed before acquiring a GPUVA owner.
     /// Missing tables and leaves are expected; existing table storage stays allocated.
     pub(crate) fn discard_partial_map(&mut self, iova_range: Range<u64>) -> Result {
-        self.walk(iova_range, Missing::Skip, false, true, |_, ptes| {
-            for pte in ptes {
-                pte.store(0, Ordering::Relaxed);
-            }
-            Ok(())
-        })
+        self.unmap_range_with_l2(iova_range, true)
     }
 }
 
@@ -1308,6 +1916,7 @@ struct SegmentCursor<I> {
     segments: I,
     cur_phys: PhysicalAddr,
     cur_len: usize,
+    peeked: Option<(PhysicalAddr, usize)>,
     one_page: bool,
 }
 
@@ -1348,35 +1957,82 @@ impl<I: Iterator<Item = (PhysicalAddr, usize)>> SegmentCursor<I> {
             segments,
             cur_phys,
             cur_len,
+            peeked: None,
             one_page,
         })
     }
 
-    fn next_page(&mut self, iova: u64) -> Result<PhysicalAddr> {
-        if !self.one_page && self.cur_len == 0 {
-            loop {
-                let Some((dma_addr, dma_len)) = self.segments.next() else {
-                    pr_err!(
-                        "UATPageTable::map_segments: scatterlist ended before IOVA {:#x}\n",
-                        iova
-                    );
-                    return Err(EINVAL);
-                };
-                if (dma_addr & (UAT_PGMSK as PhysicalAddr)) != 0 || (dma_len & UAT_PGMSK) != 0 {
-                    pr_err!(
-                        "UATPageTable::map_segments: segment {:#x}:{:#x} not page-aligned\n",
-                        dma_addr,
-                        dma_len
-                    );
-                    return Err(EINVAL);
-                }
-                if dma_len > 0 {
-                    self.cur_phys = dma_addr;
-                    self.cur_len = dma_len;
-                    break;
-                }
+    fn next_nonempty_segment(&mut self) -> Result<Option<(PhysicalAddr, usize)>> {
+        if let Some(seg) = self.peeked.take() {
+            return Ok(Some(seg));
+        }
+        for (dma_addr, dma_len) in self.segments.by_ref() {
+            if (dma_addr & (UAT_PGMSK as PhysicalAddr)) != 0 || (dma_len & UAT_PGMSK) != 0 {
+                pr_err!(
+                    "UATPageTable::map_segments: segment {:#x}:{:#x} not page-aligned\n",
+                    dma_addr,
+                    dma_len
+                );
+                return Err(EINVAL);
+            }
+            if dma_len > 0 {
+                return Ok(Some((dma_addr, dma_len)));
             }
         }
+        Ok(None)
+    }
+
+    fn ensure_current(&mut self, iova: u64) -> Result {
+        if !self.one_page && self.cur_len == 0 {
+            let Some((dma_addr, dma_len)) = self.next_nonempty_segment()? else {
+                pr_err!(
+                    "UATPageTable::map_segments: scatterlist ended before IOVA {:#x}\n",
+                    iova
+                );
+                return Err(EINVAL);
+            };
+            self.cur_phys = dma_addr;
+            self.cur_len = dma_len;
+        }
+        Ok(())
+    }
+
+    /// Checks whether the cursor begins with a naturally `size`-aligned, physically contiguous run
+    /// of at least `size` bytes (coalescing adjacent physically contiguous segments if needed),
+    /// without consuming it.
+    fn peek_contiguous(&mut self, iova: u64, size: usize) -> Result<Option<PhysicalAddr>> {
+        if self.one_page {
+            return Ok(None);
+        }
+        self.ensure_current(iova)?;
+        if (self.cur_phys & (size as PhysicalAddr - 1)) != 0 {
+            return Ok(None);
+        }
+        while self.cur_len < size {
+            let Some((next_phys, next_len)) = self.next_nonempty_segment()? else {
+                break;
+            };
+            if Some(next_phys) == self.cur_phys.checked_add(self.cur_len as PhysicalAddr) {
+                self.cur_len = self.cur_len.checked_add(next_len).ok_or(EOVERFLOW)?;
+            } else {
+                self.peeked = Some((next_phys, next_len));
+                break;
+            }
+        }
+        if self.cur_len >= size {
+            Ok(Some(self.cur_phys))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn advance(&mut self, size: usize) {
+        self.cur_phys += size as PhysicalAddr;
+        self.cur_len -= size;
+    }
+
+    fn next_page(&mut self, iova: u64) -> Result<PhysicalAddr> {
+        self.ensure_current(iova)?;
         let phys = self.cur_phys;
         if !self.one_page {
             self.cur_phys += UAT_PGSZ as PhysicalAddr;
@@ -1556,6 +2212,217 @@ mod pgtable_charge_tests {
         // SAFETY: The root came from Page::into_phys() above and the page table that borrowed
         // it is gone.
         unsafe { Page::from_phys(ttb) };
+        Ok(())
+    }
+}
+
+#[kunit_tests(asahi_pgtable_large)]
+mod pgtable_large_tests {
+    use super::*;
+    use crate::memacct::{
+        Client,
+        Ledger,
+        Limits,
+        Usage, //
+    };
+
+    const PG: u64 = UAT_PGSZ as u64;
+    /// 32 MiB-aligned dummy physical base (only written into PTEs, never accessed).
+    const PHYS: PhysicalAddr = 0x8_0000_0000;
+
+    struct LargeParamGuard {
+        prev_cont: u32,
+        prev_l2: u32,
+    }
+
+    impl LargeParamGuard {
+        fn set(cont: u32, l2: u32) -> Self {
+            let prev_cont = UAT_CONT_PTE_ENABLE.swap(cont, Ordering::SeqCst);
+            let prev_l2 = UAT_L2_BLOCK_ENABLE.swap(l2, Ordering::SeqCst);
+            Self { prev_cont, prev_l2 }
+        }
+    }
+
+    impl Drop for LargeParamGuard {
+        fn drop(&mut self) {
+            UAT_CONT_PTE_ENABLE.store(self.prev_cont, Ordering::SeqCst);
+            UAT_L2_BLOCK_ENABLE.store(self.prev_l2, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn cont_pte_maps_coalesced_segments_and_breaks_on_partial_unmap_and_reprot() -> Result {
+        let _guard = LargeParamGuard::set(1, 0);
+        let mut pt = UatPageTable::new(42, 42)?;
+        let before = UAT_CONT_BLOCKS.load(Ordering::Relaxed);
+
+        // Two contiguous 1 MiB segments coalesce into one 2 MiB contiguous PTE group.
+        let half = (UAT_CONT_SIZE / 2) as usize;
+        let iova = 0x400_0000u64;
+        pt.map_segments(
+            iova..iova + UAT_CONT_SIZE,
+            [(PHYS, half), (PHYS + half as PhysicalAddr, half)].into_iter(),
+            0,
+            prot::PROT_GPU_SHARED_RW,
+            false,
+        )?;
+        assert_eq!(UAT_CONT_BLOCKS.load(Ordering::Relaxed), before + 1);
+        assert!(pt.has_cont);
+        assert_ne!(pt.leaf_entry(iova)? & UAT_CONT_BIT, 0);
+        assert_ne!(pt.leaf_entry(iova + UAT_CONT_SIZE - PG)? & UAT_CONT_BIT, 0);
+        assert_eq!(pt.translate_iova(iova + PG)?, PHYS + PG);
+
+        // Unaligned IOVA must not set the contiguous bit.
+        let unaligned = iova + UAT_CONT_SIZE + PG;
+        pt.map_pages(
+            unaligned..unaligned + UAT_CONT_SIZE,
+            PHYS + UAT_CONT_SIZE,
+            prot::PROT_GPU_SHARED_RW,
+            false,
+        )?;
+        assert_eq!(UAT_CONT_BLOCKS.load(Ordering::Relaxed), before + 1);
+        assert_eq!(pt.leaf_entry(unaligned)? & UAT_CONT_BIT, 0);
+        pt.unmap_pages(unaligned..unaligned + UAT_CONT_SIZE)?;
+
+        // Partial unmap of the 2 MiB contiguous group breaks UAT_CONT_BIT and widens TLBI.
+        pt.unmap_pages(iova..iova + PG)?;
+        assert_eq!(pt.take_tlbi_widen_mask(), UAT_CONT_MASK);
+        assert_eq!(pt.leaf_entry(iova), Err(EFAULT));
+        assert_eq!(pt.leaf_entry(iova + PG)? & UAT_CONT_BIT, 0);
+        assert_eq!(pt.leaf_entry(iova + UAT_CONT_SIZE - PG)? & UAT_CONT_BIT, 0);
+        assert_eq!(pt.translate_iova(iova + PG)?, PHYS + PG);
+        pt.unmap_pages(iova + PG..iova + UAT_CONT_SIZE)?;
+        assert_eq!(pt.take_tlbi_widen_mask(), 0);
+
+        // Partial reprot clears UAT_CONT_BIT on straddling pages and widens TLBI.
+        let iova2 = 0x440_0000u64;
+        pt.map_pages(
+            iova2..iova2 + UAT_CONT_SIZE,
+            PHYS,
+            prot::PROT_GPU_SHARED_RW,
+            false,
+        )?;
+        assert_ne!(pt.leaf_entry(iova2)? & UAT_CONT_BIT, 0);
+        pt.reprot_pages(iova2..iova2 + PG, prot::PROT_GPU_SHARED_RO)?;
+        assert_eq!(pt.take_tlbi_widen_mask(), UAT_CONT_MASK);
+        assert_eq!(pt.leaf_entry(iova2)? & UAT_CONT_BIT, 0);
+        assert_eq!(pt.leaf_entry(iova2 + PG)? & UAT_CONT_BIT, 0);
+        assert!(pt.covers_range(iova2..iova2 + PG, true, false)?);
+        assert!(!pt.covers_range(iova2..iova2 + PG, true, true)?);
+        assert!(pt.covers_range(iova2 + PG..iova2 + UAT_CONT_SIZE, true, true)?);
+        pt.unmap_pages(iova2..iova2 + UAT_CONT_SIZE)?;
+        Ok(())
+    }
+
+    static L2_CHARGE: Ledger = Ledger::new();
+
+    #[test]
+    fn l2_block_maps_translates_covers_splits_and_charges() -> Result {
+        let _guard = LargeParamGuard::set(1, 1);
+        // Room for the root and L2 table only: L2 block must not allocate an L3 table.
+        L2_CHARGE.set_limits(Limits {
+            device: 0,
+            client: 2 * PG,
+        });
+        let client = Client::new()?;
+        let mut pt = UatPageTable::new(42, 42)?;
+        pt.charge_to(Usage::new(&L2_CHARGE, client.clone()));
+
+        let l2_before = UAT_L2_BLOCKS.load(Ordering::Relaxed);
+        let iova = 0x800_0000u64;
+        pt.map_segments(
+            iova..iova + UAT_L2_SIZE,
+            [(PHYS, UAT_L2_SIZE as usize)].into_iter(),
+            0,
+            prot::PROT_GPU_SHARED_RW,
+            false,
+        )?;
+        assert_eq!(UAT_L2_BLOCKS.load(Ordering::Relaxed), l2_before + 1);
+        assert_eq!(pt.l2_blocks, 1);
+        assert_eq!(pt.tables, 1);
+        assert_eq!(client.committed(), 2 * PG);
+        assert_eq!(pt.ensure_unmapped(iova..iova + PG), Err(EBUSY));
+        assert_eq!(pt.prepare_map(iova + PG..iova + 2 * PG), Err(EBUSY));
+        assert!(pt.covers_range(iova..iova + UAT_L2_SIZE, true, true)?);
+        assert!(pt.covers_range(iova + PG..iova + 3 * PG, true, true)?);
+        assert_eq!(pt.translate_iova(iova + 5 * PG + 0x123)?, PHYS + 5 * PG + 0x123);
+
+        let mut pages = [0u64; 4];
+        pt.translate_pages(iova + 2 * PG..iova + 6 * PG, &mut pages)?;
+        for (k, &pa) in pages.iter().enumerate() {
+            assert_eq!(pa, PHYS + (2 + k as u64) * PG);
+        }
+
+        // Whole-block reprot updates the L2 block in place without allocating an L3 table.
+        pt.reprot_pages(iova..iova + UAT_L2_SIZE, prot::PROT_GPU_SHARED_RO)?;
+        assert_eq!(pt.l2_blocks, 1);
+        assert_eq!(pt.tables, 1);
+        assert_eq!(pt.take_tlbi_widen_mask(), UAT_L2_MASK);
+        assert!(pt.covers_range(iova..iova + UAT_L2_SIZE, true, false)?);
+        assert!(!pt.covers_range(iova..iova + UAT_L2_SIZE, true, true)?);
+
+        // Partial unmap splits the L2 block into an L3 table (charged via Commit past limit).
+        pt.unmap_pages(iova..iova + PG)?;
+        assert_eq!(pt.l2_blocks, 0);
+        assert_eq!(pt.tables, 2);
+        assert_eq!(client.committed(), 3 * PG);
+        assert_eq!(pt.take_tlbi_widen_mask(), UAT_L2_MASK);
+        assert_eq!(pt.leaf_entry(iova), Err(EFAULT));
+        assert_eq!(pt.translate_iova(iova + PG)?, PHYS + PG);
+        assert_eq!(
+            pt.translate_iova(iova + UAT_L2_SIZE - PG)?,
+            PHYS + UAT_L2_SIZE - PG
+        );
+        assert!(pt.covers_range(iova + PG..iova + UAT_L2_SIZE, true, false)?);
+        assert!(!pt.covers_range(iova + PG..iova + UAT_L2_SIZE, true, true)?);
+        pt.unmap_pages(iova + PG..iova + UAT_L2_SIZE)?;
+
+        // Re-mapping 32 MiB into the same slot (which already holds an L3 table) falls back
+        // to L3 and emits 16 contiguous 2 MiB groups.
+        let cont_before = UAT_CONT_BLOCKS.load(Ordering::Relaxed);
+        pt.map_pages(
+            iova..iova + UAT_L2_SIZE,
+            PHYS,
+            prot::PROT_GPU_SHARED_RW,
+            false,
+        )?;
+        assert_eq!(pt.l2_blocks, 0);
+        assert_eq!(
+            UAT_CONT_BLOCKS.load(Ordering::Relaxed),
+            cont_before + (UAT_L2_SIZE / UAT_CONT_SIZE) as u32
+        );
+        assert_ne!(pt.leaf_entry(iova)? & UAT_CONT_BIT, 0);
+        pt.unmap_pages(iova..iova + UAT_L2_SIZE)?;
+        drop(pt);
+        assert_eq!(client.committed(), 0);
+        assert_eq!(L2_CHARGE.user_committed.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn l2_block_full_unmap_and_discard_partial_map() -> Result {
+        let _guard = LargeParamGuard::set(0, 1);
+        let mut pt = UatPageTable::new(42, 42)?;
+        let iova = 0x800_0000u64;
+        pt.map_pages(
+            iova..iova + 2 * UAT_L2_SIZE,
+            PHYS,
+            prot::PROT_GPU_SHARED_RW,
+            false,
+        )?;
+        assert_eq!(pt.l2_blocks, 2);
+
+        // Full unmap of the first 32 MiB block clears it directly without splitting.
+        pt.unmap_pages(iova..iova + UAT_L2_SIZE)?;
+        assert_eq!(pt.l2_blocks, 1);
+        assert_eq!(pt.take_tlbi_widen_mask(), 0);
+        pt.ensure_unmapped(iova..iova + UAT_L2_SIZE)?;
+        assert!(pt.covers_range(iova + UAT_L2_SIZE..iova + 2 * UAT_L2_SIZE, true, true)?);
+
+        // discard_partial_map over an already-unmapped + live L2 block range clears the rest.
+        pt.discard_partial_map(iova..iova + 2 * UAT_L2_SIZE)?;
+        assert_eq!(pt.l2_blocks, 0);
+        pt.ensure_unmapped(iova..iova + 2 * UAT_L2_SIZE)?;
         Ok(())
     }
 }
