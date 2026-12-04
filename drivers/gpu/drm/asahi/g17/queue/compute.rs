@@ -954,6 +954,11 @@ impl Queue {
     pub(crate) fn has_replays(&self) -> bool {
         self.replays.len != 0
     }
+    pub(crate) fn has_pending_failed(&self) -> bool {
+        self.pending_failed
+            .iter()
+            .any(|(_, fence)| crate::g17::job::fence_status(fence) == 0)
+    }
     pub(crate) fn configuring(&self) -> bool {
         self.configuration.is_some()
     }
@@ -2054,6 +2059,7 @@ impl Queue {
             && !self.quarantined
             && self.active.len == 0
             && self.replays.len == 0
+            && !self.has_pending_failed()
             && self.previous.is_none()
             // Borrow acquisition is serialized by the device mutex. Avoid
             // touching the separate loan counter for an otherwise busy queue.
@@ -2293,6 +2299,7 @@ impl Queue {
             && !self.quarantined
             && self.active.len == 0
             && self.replays.len == 0
+            && !self.has_pending_failed()
             && self.previous.is_none()
     }
     /// Recycled queues are vacated regardless of the warm cap.
@@ -3944,6 +3951,7 @@ impl Queue {
             && self.exit.is_none()
             && self.active.len == 0
             && self.replays.len == 0
+            && !self.has_pending_failed()
             && self.previous.is_none()
             && self.pool_phase == PoolPhase::Populated
             && !self.source_hint.has_readers(&self.source_readers)

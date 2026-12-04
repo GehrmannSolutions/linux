@@ -185,6 +185,7 @@ impl Queue {
     fn is_primary(&self) -> bool { self.primary }
     fn active_len(&self) -> u32 { self.active }
     fn has_replays(&self) -> bool { false }
+    fn has_pending_failed(&self) -> bool { false }
     fn configuring(&self) -> bool { false }
     fn release_owner(&mut self) -> Result<bool> {
         self.owner = None;

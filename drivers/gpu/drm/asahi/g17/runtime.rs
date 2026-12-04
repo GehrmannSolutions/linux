@@ -101,6 +101,9 @@ pub(super) struct ComputeCell {
     /// Lock-free mirror of [`compute::Queue::sustained`], so `compute_direct()` keeps every kick
     /// of an owner whose primary channel runs short kicks on that channel without a lock.
     sustained: core::sync::atomic::AtomicBool,
+    /// Lock-free mirror of whether this cell has any active, configuring, replay-parked, or
+    /// pending-failed work that an intra-queue compute barrier on channel 0 must synchronize with.
+    barrier_pending: core::sync::atomic::AtomicBool,
 }
 
 impl ComputeCell {
@@ -113,6 +116,7 @@ impl ComputeCell {
                 configuring: core::sync::atomic::AtomicBool::new(false),
                 last_published: core::sync::atomic::AtomicU64::new(0),
                 sustained: core::sync::atomic::AtomicBool::new(false),
+                barrier_pending: core::sync::atomic::AtomicBool::new(false),
             }),
             GFP_KERNEL,
         )
@@ -133,12 +137,20 @@ impl ComputeCell {
                 self.last_published
                     .store(queue.last_published(), Ordering::Release);
                 self.sustained.store(queue.sustained(), Ordering::Release);
+                self.barrier_pending.store(
+                    queue.active_len() != 0
+                        || queue.configuring()
+                        || queue.has_replays()
+                        || queue.has_pending_failed(),
+                    Ordering::Release,
+                );
             }
             None => {
                 self.active_len.store(0, Ordering::Release);
                 self.configuring.store(false, Ordering::Release);
                 self.last_published.store(0, Ordering::Release);
                 self.sustained.store(false, Ordering::Release);
+                self.barrier_pending.store(false, Ordering::Release);
             }
         }
     }
@@ -155,6 +167,12 @@ impl ComputeCell {
     /// Lock-free hint: this cell's queue runs sustained heavy work ([`compute::Queue::sustained`]).
     pub(super) fn sustained(&self) -> bool {
         self.sustained.load(Ordering::Acquire)
+    }
+
+    /// Lock-free hint: this cell holds unretired, configuring, replay-parked, or pending-failed
+    /// compute work that an intra-queue compute barrier must synchronize with under the device mutex.
+    pub(super) fn barrier_pending(&self) -> bool {
+        self.barrier_pending.load(Ordering::Acquire)
     }
 
     /// The installed queue, locked; None once the registry gave it up.
@@ -1231,7 +1249,10 @@ impl Registry {
                 .as_ref()
                 .and_then(|entry| entry.queue.as_deref())
                 .is_some_and(|queue| {
-                    queue.active_len() != 0 || queue.has_replays() || queue.configuring()
+                    queue.active_len() != 0
+                        || queue.has_replays()
+                        || queue.has_pending_failed()
+                        || queue.configuring()
                 });
             if busy {
                 return Err(EAGAIN);
@@ -3453,7 +3474,6 @@ impl Backend {
         let bound_count = self.context.compute_binding_count() as usize;
         if bound_count == 0
             || bound_count > super::pairs::COMPUTE_CHANNELS_MAX
-            || (bound_count > 1 && packet.order.wait_through[1].is_some())
             || packet.cancel_requested()
             || packet.completion.status().get() != 0
             || self.admission_open().is_err()
@@ -3495,6 +3515,19 @@ impl Backend {
         let cached_count = cells.iter().filter(|cell| cell.is_some()).count();
         if cached_count != bound_count || cells[0].is_none() {
             return None;
+        }
+        // Only fall back to the device mutex for an intra-queue compute barrier when a sibling
+        // channel is detached or holds active, configuring, replay-parked, or pending-failed work;
+        // completely idle bound siblings carry no unretired predecessor, so channel 0 can publish
+        // directly behind its own implicit ring parent.
+        if bound_count > 1 && packet.order.wait_through[1].is_some() {
+            let sibling_busy = cells[1..]
+                .iter()
+                .flatten()
+                .any(|cell| cell.qid().is_none() || cell.barrier_pending());
+            if sibling_busy {
+                return None;
+            }
         }
         let target_qid = cells[0].as_ref()?.qid()?;
         let (mut direct_frontier, direct_native, direct_holds, cross_qid_mask) =

@@ -126,8 +126,19 @@ def build_harness(mutation=None):
             1,
         )
     elif mutation == 'direct-allows-multi-barrier':
-        direct_fn = direct_fn.replace(
-            '            || (bound_count > 1 && packet.order.wait_through[1].is_some())\n', '', 1)
+        old = (
+            '        if bound_count > 1 && packet.order.wait_through[1].is_some() {\n'
+            '            let sibling_busy = cells[1..]\n'
+            '                .iter()\n'
+            '                .flatten()\n'
+            '                .any(|cell| cell.qid().is_none() || cell.barrier_pending());\n'
+            '            if sibling_busy {\n'
+            '                return None;\n'
+            '            }\n'
+            '        }\n'
+        )
+        assert old in direct_fn, 'direct-allows-multi-barrier anchor missing'
+        direct_fn = direct_fn.replace(old, '', 1)
     elif mutation == 'direct-blocks-sibling':
         direct_fn = direct_fn.replace(
             '                } else if can_add_sibling && all_busy {\n'
@@ -215,6 +226,7 @@ def build_harness(mutation=None):
         ordered_ok(
             drain_sib_fn,
             'queue.owner() == Some(owner) && !queue.is_primary()',
+            'queue.has_pending_failed()',
             'if busy {',
             'return Err(EAGAIN);',
             '.release_owner()?',
@@ -244,6 +256,7 @@ def build_harness(mutation=None):
             direct_fn,
             'bound_count > super::pairs::COMPUTE_CHANNELS_MAX',
             'bound_count > 1 && packet.order.wait_through[1].is_some()',
+            'cell.qid().is_none() || cell.barrier_pending()',
             'let (primary_configuring, primary_active, _) = primary.load_hint();',
             'if primary_active == 0 && !primary_configuring',
             'let (configuring, active, last_published) = cell.load_hint();',

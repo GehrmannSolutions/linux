@@ -72,8 +72,8 @@ MUTATIONS = {
                     '    board.compute_channels() > 1 || !board.g17d_forms()\n')],
     'max-channels': [('pairs', '    COMPUTE_CHANNELS.store(board.compute_channels(), Relaxed);',
                       '    COMPUTE_CHANNELS.store(COMPUTE_CHANNELS_MAX as u8, Relaxed);')],
-    'multi-channel-max': [('initdata', '    host_only_render_kicks: true,\n    compute_channels: 1,\n',
-                           '    host_only_render_kicks: true,\n    compute_channels: 3,\n')],
+    'multi-channel-max': [('initdata', '    g17d_forms: true,\n    host_only_render_kicks: false,\n    compute_channels: 1,\n',
+                           '    g17d_forms: true,\n    host_only_render_kicks: false,\n    compute_channels: 3,\n')],
     'colliding-bit': [('uapi', '#define DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL ((1ULL) << 42)',
                        '#define DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL ((1ULL) << 39)')],
     'unsynced-binding': [('file', '    uapi::DRM_ASAHI_FEATURE_COMPUTE_MULTI_CHANNEL as u64;',
@@ -194,10 +194,11 @@ fn main() {
     // A GPU that never selects an M5 board (G17P) has one channel per owner: no bit.
     assert_eq!(pairs::compute_channels_per_owner(), 1);
     assert_eq!(reported() & bit, 0, "single-channel G17P keeps its own sibling queues");
-    // The production boards: only the M5 Pro holds several channels per owner, so only it
-    // reports the bit; the M5 Max, M5 Ultra and M5 run one firmware compute queue per queue.
+    // The production boards: M5 Pro (J714) and M5 Max (J716C) hold several channels per owner
+    // and report the bit; M5 Ultra (J775D) and M5 (J813/J704) run one firmware compute queue per
+    // queue.
     for &(name, channels) in BOARDS {
-        let multi = name == "J714";
+        let multi = name == "J714" || name == "J716C";
         assert!(channels >= 1 && usize::from(channels) <= pairs::COMPUTE_CHANNELS_MAX, "{}", name);
         for (g17d, clusters) in [(false, 1), (false, 2), (true, 4), (true, 8)] {
             let board = Board { g17d, clusters, compute_channels: channels };
@@ -207,8 +208,10 @@ fn main() {
             assert_eq!(reported() & bit, if multi { bit } else { 0 }, "{}: reported", name);
         }
     }
-    assert_eq!(BOARDS.iter().find(|b| b.0 == "J714").unwrap().1 as usize, pairs::COMPUTE_CHANNELS_MAX,
-               "the M5 Pro holds the most channels");
+    for name in ["J714", "J716C"] {
+        assert_eq!(BOARDS.iter().find(|b| b.0 == name).unwrap().1 as usize, pairs::COMPUTE_CHANNELS_MAX,
+                   "{} holds the most channels", name);
+    }
     // Set exactly when an owner may hold more than one channel, and nothing else.
     for channels in 0..=u8::MAX {
         assert_eq!(compute_channel_features(channels), if channels > 1 { bit } else { 0 });

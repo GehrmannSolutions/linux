@@ -144,6 +144,7 @@ struct Queue {
 impl Queue {
     // No context of these cases has a kill pending (`Queue::kill_unfinished`).
     fn kill_unfinished(&self) -> bool { false }
+    fn has_pending_failed(&self) -> bool { false }
     fn valid_ticket(&self, _: &Active, _: &Ticket) -> Result { Ok(()) }
     fn qos_owner(&self) -> u64 { 1 }
     fn context(&self) -> Option<&Arc<Context>> { self.binding.as_ref().map(|binding| &binding.context) }

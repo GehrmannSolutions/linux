@@ -82,14 +82,15 @@ def fixture():
         'pub(crate) fn owns_packet(', 'pub(crate) fn retired_held(',
         'pub(crate) fn expire_stamp_wait(', 'pub(crate) fn timeout(',
         'pub(crate) fn can_classify_timeout(', 'pub(crate) fn forfeit_head(',
-        'pub(crate) fn note_pending_failed(', 'fn clear_owner(',
+        'pub(crate) fn note_pending_failed(', 'pub(crate) fn has_pending_failed(',
+        'pub(crate) fn shareable(', 'fn clear_owner(',
         'pub(crate) fn classify(']) + '\n' + item(exit, 'pub(crate) fn timed_out(')
     pairs = (G17 / 'pairs.rs').read_text()
     hz = re.search(r'pub\(crate\) const COMMAND_TIMESTAMP_HZ: u64 = ([0-9_]+);',
                    (ROOT / 'hw/t8140.rs').read_text()).group(1)
     gate = '\n'.join([f'pub(crate) const COMMAND_TIMESTAMP_HZ: u64 = {hz};'] + [
         re.search(r'(?:pub\(crate\) )?const ' + name + r': [^=]+= [^;]+;', pairs).group(0)
-        for name in ['SIBLING_EXECUTION_NS', 'SIBLING_EXECUTION_TICKS', 'SIBLING_SUSTAINED_KICKS']] + [
+        for name in ['SIBLING_EXECUTION_NS', 'SIBLING_EXECUTION_TICKS', 'SIBLING_SUSTAINED_KICKS', 'SIBLING_SUSTAINED_CAP']] + [
         item(pairs, 'pub(crate) fn heavy_run('), item(pairs, 'pub(crate) fn sustained(')]
     ).replace('crate::hw::t8140::resources::', '')
     backend = '\n'.join([
@@ -253,9 +254,21 @@ pub struct Previous { publication: Option<(u64, u64)> }
 
 ''' + item(compute, 'struct Fifo<T> {') + '\n' + item(compute, 'impl<T> Fifo<T> {') + '\n' + item(compute, 'struct Active {') + r'''
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PoolPhase { Populated }
+pub struct SourceHint;
+impl SourceHint { fn has_readers(&self, _: &()) -> bool { false } }
+
 pub struct Queue {
     active: Fifo<Active>,
+    replays: Fifo<Active>,
     graph: Graph,
+    claims: u32,
+    installed: bool,
+    growing: bool,
+    pool_phase: PoolPhase,
+    source_hint: SourceHint,
+    source_readers: (),
     quarantined: bool,
     quarantine_error: Option<Error>,
     failure_status_pending: bool,
@@ -359,8 +372,11 @@ mod owed {
     fn queue(m5: bool) -> Queue {
         Queue {
             active: Fifo::new().unwrap(),
+            replays: Fifo::new().unwrap(),
             graph: Graph { m5, stamps: RefCell::new(VecDeque::new()), stamp: Cell::new(stamp_of(0x0f)),
                 cursors: Cell::new(Cursors { producer: 4, consumer: 4, count: 64 }) },
+            claims: 0, installed: true, growing: false, pool_phase: PoolPhase::Populated,
+            source_hint: SourceHint, source_readers: (),
             quarantined: false, quarantine_error: None, failure_status_pending: false,
             retirement_proved: false, retired_by_teardown: false, spared_quarantine: false,
             spared_deferred: false, awaiting_witness: false, retire_pending: false, last_end: 0,
@@ -455,7 +471,7 @@ mod owed {
             assert_eq!(q.heavy_run, 2, "two exact heavy records, nothing from the recordless kick");
             assert!(g17::pairs::sustained(q.heavy_run));
         });
-        // One short record ends the run.
+        // One short record decays the run from 2 to 1 and closes the gate.
         let p4 = with_queue(&b, |q| {
             let p4 = publish(q, 0x13, true);
             record(q, &p4, [9_000, 9_000 + ticks(3)]);
@@ -464,7 +480,33 @@ mod owed {
         });
         scan(&b);
         assert!(result(&p4).is_some());
-        with_queue(&b, |q| assert_eq!(q.heavy_run, 0, "a short kick closes the gate"));
+        with_queue(&b, |q| {
+            assert_eq!(q.heavy_run, 1, "one short kick decays the run from 2 to 1");
+            assert!(!g17::pairs::sustained(q.heavy_run), "decay to 1 closes the gate");
+        });
+    }
+
+    #[test]
+    fn shareable_waits_for_pending_failed_fence_signal() {
+        let mut q = queue(true);
+        let p = publish(&mut q, 0x20, true);
+        record(&mut q, &p, [100, 200]);
+        p.producers.set(Err(EIO));
+        q.graph.stamp.set(stamp_of(0x20));
+        let b = backend(q, vec![]);
+        let mut deferred = DeferredBatch::worker().unwrap();
+        with_firmware(&b, |firmware| firmware.scan_compute(None, &mut deferred)).unwrap();
+        with_queue(&b, |q| {
+            assert_eq!(q.active.len, 0, "retired kick left the ring");
+            assert!(q.retirement_ready, "retirement_ready is set on empty ring");
+            assert!(!q.shareable(),
+                "channel with an unsignalled pending_failed error fence must not be handed over");
+        });
+        deferred.finish();
+        with_queue(&b, |q| {
+            assert!(q.shareable(),
+                "once the error fence signals off-lock, the idle channel becomes shareable");
+        });
     }
 
     #[test]

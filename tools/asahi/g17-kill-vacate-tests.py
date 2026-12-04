@@ -152,6 +152,7 @@ pub struct Queue {
 mod crate_g17_now { }
 impl Queue {
     fn qid(&self) -> u8 { self.qid }
+    fn has_pending_failed(&self) -> bool { false }
     fn context(&self) -> Option<&Arc<Context>> { self.binding.as_ref().map(|binding| &binding.context) }
 ''' + queue.replace('crate::g17::now_ns()', 'g17::now_ns()') + r'''
 }

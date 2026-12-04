@@ -3032,7 +3032,7 @@ pub(crate) const J716C: Board = Board {
     // G17D has distinct kick encodings, and common 26A428 publishes descriptors
     // on the item ring. Qualify those interfaces separately.
     host_only_render_kicks: true,
-    compute_channels: 1,
+    compute_channels: 3,
 };
 
 /// J775D's performance controllers run from P3.

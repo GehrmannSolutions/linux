@@ -73,9 +73,9 @@ MUTATIONS = {
                          '            && primary_sustained()')],
     'select-sources-anywhere': [('runtime', '        if let Some((qid, _)) = primary.filter(|_| packet.completion.sources().is_some()) {\n            return Some(qid);\n        }\n', '')],
     # (b) short kicks fan out.
-    'tiny-fans-out': [('pairs', 'if end.saturating_sub(start) >= SIBLING_EXECUTION_TICKS {', 'if end >= start {')],
+    'tiny-fans-out': [('pairs', 'else if end - start >= SIBLING_EXECUTION_TICKS {', 'else if true {')],
     'no-sustain-run': [('pairs', 'run >= SIBLING_SUSTAINED_KICKS', 'run >= 1')],
-    'short-keeps-run': [('pairs', '    } else {\n        0\n    }\n}', '    } else {\n        run\n    }\n}')],
+    'short-keeps-run': [('pairs', '    } else {\n        run.saturating_sub(1)\n    }\n}', '    } else {\n        run\n    }\n}')],
     'direct-ignores-gate': [('runtime', 'let target_idx = if cached_count == 1 || !fans_out {', 'let target_idx = if cached_count == 1 {')],
     'direct-can-add-ungated': [('runtime', '        let can_add_sibling = fans_out\n            && cached_count',
                                 '        let can_add_sibling = packet.order.wait_through[1].is_none()\n            && cached_count')],
@@ -123,6 +123,7 @@ def build(mutation=None):
         const(pairs, 'SIBLING_EXECUTION_NS'),
         const(pairs, 'SIBLING_EXECUTION_TICKS').replace('crate::hw::t8140::resources::', ''),
         const(pairs, 'SIBLING_SUSTAINED_KICKS'),
+        const(pairs, 'SIBLING_SUSTAINED_CAP'),
         const(pairs, 'SIBLING_MIN_IN_FLIGHT'),
         item(pairs, 'pub(crate) fn heavy_run('),
         item(pairs, 'pub(crate) fn sustained('),
@@ -134,8 +135,12 @@ def build(mutation=None):
     sync_stats = item(runtime, 'fn sync_stats(')
     load_hint = item(runtime, 'pub(super) fn load_hint(').replace('pub(super) ', '')
     cell_sustained = item(runtime, 'pub(super) fn sustained(&self)').replace('pub(super) ', '')
+    cell_barrier_pending = item(runtime, 'pub(super) fn barrier_pending(&self)').replace('pub(super) ', '')
     fans_out = item(runtime, 'fn fans_out(').replace('super::job::Packet', 'Packet')
     direct = item(runtime, 'fn compute_direct(')
+    barrier_start = direct.index('        if bound_count > 1 && packet.order.wait_through[1].is_some() {')
+    barrier_end = direct.index('        let target_qid = cells[0].as_ref()?.qid()?;')
+    barrier_guard = direct[barrier_start:barrier_end]
     select_start = direct.index('        let primary = cells[0].as_ref()?;')
     select_end = direct.index('        let target_cell = cells[target_idx].as_ref()?;')
     route = direct[select_start:select_end].replace('super::pairs::', '')
@@ -177,6 +182,10 @@ def build(mutation=None):
         'readiness claims the primary for sources': ordered_ok(
             readiness, 'let sources_checked =', 'if bound_count != 0',
             'cells[1..].iter().flatten()', 'queue.claim()', 'self.hold_claim(Some(primary));'),
+        'direct barrier detours on busy or pending sibling': ordered_ok(
+            direct, 'if bound_count > 1 && packet.order.wait_through[1].is_some() {',
+            'cells[1..]', 'cell.qid().is_none() || cell.barrier_pending()',
+            'if sibling_busy {', 'return None;'),
         # (b, c) The direct path detours to the device-mutex path for a sibling only when it may
         # add one: a busy single channel under a closed gate, or with a single kick in flight,
         # keeps publishing directly.
@@ -219,7 +228,9 @@ def build(mutation=None):
             .replace('@@SYNC_STATS@@', sync_stats)
             .replace('@@LOAD_HINT@@', load_hint)
             .replace('@@CELL_SUSTAINED@@', cell_sustained)
+            .replace('@@CELL_BARRIER_PENDING@@', cell_barrier_pending)
             .replace('@@FANS_OUT@@', fans_out)
+            .replace('@@BARRIER_GUARD@@', barrier_guard)
             .replace('@@ROUTE@@', route)
             .replace('@@REGISTRY@@', registry)
             .replace('@@SIBLING_SOURCE@@', sibling_source)
@@ -271,39 +282,51 @@ mod compute {
     /// The routing-relevant state of one physical compute channel.
     pub struct Queue {
         pub qid: u8, pub owner: Option<u64>, pub channel_index: u8, pub active: usize,
-        pub replays: usize, pub configuring: bool, pub last_published: u64, pub heavy_run: u8,
+        pub replays: usize, pub pending_failed: bool, pub configuring: bool, pub last_published: u64, pub heavy_run: u8,
         pub reusable: bool, pub pool_vm: u32, pub pool_cap: u32,
     }
     impl Queue {
         pub fn active_len(&self) -> usize { self.active }
         pub fn configuring(&self) -> bool { self.configuring }
         pub fn last_published(&self) -> u64 { self.last_published }
+        pub fn has_pending_failed(&self) -> bool { self.pending_failed }
         @@QUEUE_SUSTAINED@@
     }
 }
 
 /// The hint fields of the production cell; the mutex-held queue is passed in.
 struct ComputeCell {
+    qid: std::sync::atomic::AtomicU8,
     active_len: AtomicU32, configuring: AtomicBool, last_published: AtomicU64, sustained: AtomicBool,
+    barrier_pending: AtomicBool,
 }
 impl ComputeCell {
     fn new() -> Arc<Self> {
-        Arc::new(Self { active_len: AtomicU32::new(0), configuring: AtomicBool::new(false),
-            last_published: AtomicU64::new(0), sustained: AtomicBool::new(false) })
+        Arc::new(Self { qid: std::sync::atomic::AtomicU8::new(0),
+            active_len: AtomicU32::new(0), configuring: AtomicBool::new(false),
+            last_published: AtomicU64::new(0), sustained: AtomicBool::new(false),
+            barrier_pending: AtomicBool::new(false) })
+    }
+    fn qid(&self) -> Option<u8> {
+        let q = self.qid.load(Ordering::Acquire);
+        (q != u8::MAX).then_some(q)
     }
     @@SYNC_STATS@@
     @@LOAD_HINT@@
     @@CELL_SUSTAINED@@
+    @@CELL_BARRIER_PENDING@@
 }
 
 struct Backend { compute_channels: u8, sibling_backoff_until: AtomicU64, gate_asked: Cell<u32> }
 impl Backend {
     @@FANS_OUT@@
-    /// compute_direct()'s lock-free channel selection: `None` sends the packet to the
-    /// device-mutex path, otherwise `(target channel, may add a sibling)`.
+    /// compute_direct()'s lock-free barrier guard and channel selection: `None` sends the packet
+    /// to the device-mutex path, otherwise `(target channel, may add a sibling)`.
     fn route(&self, packet: &Packet, cells: &[Option<Arc<ComputeCell>>; 3], cached_count: usize)
         -> Option<(usize, bool)>
     {
+        let bound_count = cached_count;
+@@BARRIER_GUARD@@
 @@ROUTE@@
         Some((target_idx, can_add_sibling))
     }
@@ -347,8 +370,8 @@ impl Registry {
 const OWNER: u64 = 7;
 
 fn channel(qid: u8, channel_index: u8, active: usize, heavy_run: u8) -> compute::Queue {
-    compute::Queue { qid, owner: Some(OWNER), channel_index, active, replays: 0, configuring: false,
-        last_published: u64::from(qid), heavy_run, reusable: false, pool_vm: 70, pool_cap: 16 }
+    compute::Queue { qid, owner: Some(OWNER), channel_index, active, replays: 0, pending_failed: false,
+        configuring: false, last_published: u64::from(qid), heavy_run, reusable: false, pool_vm: 70, pool_cap: 16 }
 }
 
 fn registry(queues: Vec<compute::Queue>) -> Registry {
@@ -384,16 +407,64 @@ fn main() {
     assert_eq!(SIBLING_EXECUTION_TICKS, 2_400, "100 us at 24 MHz");
 
     // (b) Short kicks never build a run; one long kick among short ones does not open the
-    // gate; a short kick closes it at once.
+    // gate; sustained runs decay by one per short kick (hysteresis) and saturate at
+    // SIBLING_SUSTAINED_CAP.
     assert_eq!(run_of(&[3; 64]), 0, "a stream of 3 us kicks has no heavy run");
     assert_eq!(run_of(&[99]), 0, "just under the threshold is short");
     assert!(!sustained(run_of(&[3, 3, 900, 3, 3])), "one long kick does not fan a stream out");
     assert!(!sustained(run_of(&[270])), "one heavy kick is not yet sustained");
     assert!(sustained(run_of(&[100, 270])), "two consecutive heavy kicks are");
     assert!(sustained(run_of(&[490, 490, 490])));
-    assert!(!sustained(run_of(&[490, 490, 490, 3])), "a short kick closes the gate");
-    assert_eq!(run_of(&[490; 300]), u8::MAX, "the run saturates");
+    assert_eq!(run_of(&[490, 490, 490, 3]), 2, "a single short kick decays by 1");
+    assert!(sustained(run_of(&[490, 490, 490, 3])), "sustained heavy work survives one short kick");
+    assert!(!sustained(run_of(&[490, 490, 490, 3, 3])), "repeated short kicks close the gate");
+    assert_eq!(run_of(&[490; 300]), SIBLING_SUSTAINED_CAP, "the run saturates at the hysteresis cap");
     assert_eq!(heavy_run(5, 9_000, 1_000), 0, "a backwards record measures nothing");
+
+    // (b2) barrier_pending tracks active, configuring, replay-parked, and pending-failed work.
+    let mut sib = channel(11, 1, 0, 0);
+    let sib_cell = ComputeCell::new();
+    sib_cell.sync_stats(Some(&sib));
+    assert!(!sib_cell.barrier_pending(), "idle sibling carries no pending barrier work");
+    sib.active = 1;
+    sib_cell.sync_stats(Some(&sib));
+    assert!(sib_cell.barrier_pending(), "active sibling sets barrier_pending");
+    sib.active = 0;
+    sib.replays = 1;
+    sib_cell.sync_stats(Some(&sib));
+    assert!(sib_cell.barrier_pending(), "replay-parked sibling sets barrier_pending");
+    sib.replays = 0;
+    sib.pending_failed = true;
+    sib_cell.sync_stats(Some(&sib));
+    assert!(sib_cell.barrier_pending(), "pending-failed sibling sets barrier_pending");
+    sib.pending_failed = false;
+    sib.configuring = true;
+    sib_cell.sync_stats(Some(&sib));
+    assert!(sib_cell.barrier_pending(), "configuring sibling sets barrier_pending");
+
+    // (b3) Direct intra-queue barrier routing: idle bound siblings stay direct on channel 0;
+    // active, configuring, replay-parked, pending-failed, or detached siblings fall back.
+    let barrier_pkt = packet(false, Some(7));
+    let mut c_idle = cells(&[channel(10, 0, 1, 2), channel(11, 1, 0, 0), channel(12, 2, 0, 0)]);
+    assert_eq!(backend().route(&barrier_pkt, &c_idle, 3), Some((0, false)),
+        "barrier with idle bound siblings stays direct on channel 0");
+    assert_eq!(backend().route(&barrier_pkt, &cells(&[channel(10, 0, 1, 2), channel(11, 1, 1, 0)]), 2),
+        None, "barrier with active sibling falls back to device mutex");
+    let mut cfg_sib = channel(11, 1, 0, 0);
+    cfg_sib.configuring = true;
+    assert_eq!(backend().route(&barrier_pkt, &cells(&[channel(10, 0, 1, 2), cfg_sib]), 2),
+        None, "barrier with configuring sibling falls back");
+    let mut rep_sib = channel(11, 1, 0, 0);
+    rep_sib.replays = 1;
+    assert_eq!(backend().route(&barrier_pkt, &cells(&[channel(10, 0, 1, 2), rep_sib]), 2),
+        None, "barrier with replay-parked sibling falls back");
+    let mut pf_sib = channel(11, 1, 0, 0);
+    pf_sib.pending_failed = true;
+    assert_eq!(backend().route(&barrier_pkt, &cells(&[channel(10, 0, 1, 2), pf_sib]), 2),
+        None, "barrier with pending-failed sibling falls back");
+    c_idle[1].as_ref().unwrap().qid.store(u8::MAX, Ordering::Release);
+    assert_eq!(backend().route(&barrier_pkt, &c_idle, 3), None,
+        "barrier with detached sibling falls back");
 
     let b = backend();
     // (a, b) The gate: only independent commands without sources, and the primary's state is

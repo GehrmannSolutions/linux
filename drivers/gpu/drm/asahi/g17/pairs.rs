@@ -132,13 +132,21 @@ pub(crate) fn overlaps(in_flight: usize) -> bool {
     in_flight >= SIBLING_MIN_IN_FLIGHT
 }
 
+/// Saturation cap for [`heavy_run`]: sustained heavy work survives a brief
+/// burst of short helper kicks without dropping sibling fan-out on every
+/// `< 100 us` dispatch.
+pub(crate) const SIBLING_SUSTAINED_CAP: u8 = 4;
+
 /// Folds the execution record `[start, end]` of a retired compute kick into its channel's run of
-/// consecutive heavy kicks.
+/// heavy kicks using decay hysteresis rather than hard-resetting to zero on a single short kick.
+/// A backwards record (`end < start`) measures nothing and resets the run.
 pub(crate) fn heavy_run(run: u8, start: u64, end: u64) -> u8 {
-    if end.saturating_sub(start) >= SIBLING_EXECUTION_TICKS {
-        run.saturating_add(1)
-    } else {
+    if end < start {
         0
+    } else if end - start >= SIBLING_EXECUTION_TICKS {
+        run.saturating_add(1).min(SIBLING_SUSTAINED_CAP)
+    } else {
+        run.saturating_sub(1)
     }
 }
 
