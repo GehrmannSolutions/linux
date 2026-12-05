@@ -773,7 +773,8 @@ static void afk_compact_tx_desync(struct apple_dcp_afkep *ep, int error)
 }
 
 static int afk_send_compact_fragment(struct apple_dcp_afkep *ep, u16 intf_id,
-				     const void *body, size_t size, u32 total)
+				     const void *body, size_t size, u32 total,
+				     bool allow_closed)
 {
 	struct epic_compact_hdr *chdr;
 	struct afk_qe *qhdr;
@@ -801,7 +802,9 @@ static int afk_send_compact_fragment(struct apple_dcp_afkep *ep, u16 intf_id,
 	memcpy(message + offsetof(struct epic_compact_hdr, timestamp), body, size);
 
 	spin_lock_irqsave(&ep->lock, flags);
-	if (ep->compact_shutting_down || ep->stopping) {
+	if (ep->compact_shutting_down || ep->stopping ||
+	    (!allow_closed &&
+	     READ_ONCE(ep->dcp->sleep_v27_closed) != DCP_V27_TX_LIVE)) {
 		ret = -ESHUTDOWN;
 		goto out_unlock;
 	}
@@ -918,13 +921,15 @@ struct afk_compact_fragment {
 	const void *body;
 	size_t size;
 	u32 total;
+	bool continuation;
 };
 
 static int afk_compact_fragment_enqueue(void *data)
 {
 	struct afk_compact_fragment *f = data;
 
-	return afk_send_compact_fragment(f->ep, f->intf_id, f->body, f->size, f->total);
+	return afk_send_compact_fragment(f->ep, f->intf_id, f->body, f->size,
+					 f->total, f->continuation);
 }
 
 /*
@@ -971,12 +976,13 @@ static int afk_send_compact(struct apple_dcp_afkep *ep, u16 intf_id, u8 type,
 			struct afk_compact_fragment first = {
 				.ep = ep, .intf_id = intf_id, .body = body,
 				.size = chunk, .total = total,
+				.continuation = category == 2,
 			};
 
 			ret = dcp_dptx_send_gated(ep, afk_compact_fragment_enqueue, &first);
 		} else {
 			ret = afk_send_compact_fragment(ep, intf_id, body + offset,
-							chunk, total);
+							chunk, total, true);
 		}
 		if (ret == -EAGAIN) {
 			if (!waiting_for_space) {
@@ -1753,9 +1759,14 @@ static int afk_send_compact_command(struct apple_epic_service *service, u8 type,
 	}
 
 	spin_lock_irqsave(&ep->lock, flags);
-	if (ep->compact_shutting_down || ep->stopping || ep->tx_paused || ep->rx_paused) {
+	ret = 0;
+	if (ep->compact_shutting_down || ep->stopping ||
+	    READ_ONCE(ep->dcp->sleep_v27_closed) != DCP_V27_TX_LIVE)
+		ret = -ESHUTDOWN;
+	else if (ep->tx_paused || ep->rx_paused)
+		ret = -EBUSY;
+	if (ret) {
 		spin_unlock_irqrestore(&ep->lock, flags);
-		ret = (ep->compact_shutting_down || ep->stopping) ? -ESHUTDOWN : -EBUSY;
 		goto out;
 	}
 	list_add_tail(&pending.node, &ep->compact_cmds);
