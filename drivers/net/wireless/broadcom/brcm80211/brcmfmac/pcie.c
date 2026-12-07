@@ -3906,12 +3906,15 @@ static int brcmf_pcie_pm_prepare(struct device *dev)
 	devinfo = bus->bus_priv.pcie->devinfo;
 	/*
 	 * Before the wiphy's suspend, which keeps WoWLAN for a sleep deeper than
-	 * suspend-to-idle only with this: the device's wake source is the DT one (wowl_irq)
-	 * and the platform relays its wake in this sleep.
+	 * suspend-to-idle only with wowl_deep_relay. Not set for now, even where the
+	 * platform relays the wake (apple_sleep_radio_wake_relayed()): the link and the
+	 * port go down in that sleep and come back through a cold bring-up while the
+	 * firmware keeps running and associated, and the first BAR0 read at resume then
+	 * sometimes never completes, which hangs device resume until the watchdog resets
+	 * the machine. Resetting the function (FLR) first does not clear it. Without the
+	 * relay, cfg80211 disconnects before the sleep and the radio sleeps idle.
 	 */
-	bus->wowl_deep_relay = devinfo->wowl_irq && device_may_wakeup(dev) &&
-			       pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&
-			       apple_sleep_radio_wake_relayed();
+	bus->wowl_deep_relay = false;
 	if (!devinfo->fwseed ||
 	    devinfo->pdev->device != BRCM_PCIE_4378_DEVICE_ID ||
 	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE)

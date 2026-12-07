@@ -660,13 +660,13 @@ for(int up=0;up<2;up++)for(int fail=0;fail<2;fail++) {
  assert(!devinfo.s2idle_d0 && devinfo.d3_suspended && bar_reads==1);
  assert(resumed_calls==1 && last_resumed_err==-EUCLEAN && !removes && !probes);
  assert(brcmf_pcie_quick_check_isr(0,&devinfo)==IRQ_NONE && bar_reads==1);cases++;
- /* WoWLAN in a firmware sleep the platform relays the wake for: prepare() decides it
-  * from the DT wake source, device_may_wakeup() and the platform; complete() forgets it. */
+ /* prepare() does not arm the deep relay, whatever the platform relays (the firmware
+  * does not come back reliably from a sleep that takes the link); complete() clears it. */
  for(int relay=0;relay<2;relay++)for(int deep=0;deep<2;deep++)for(int irq=0;irq<2;irq++) {
   reset();relayed=relay;devinfo.wowl_irq=irq;
   pm_suspend_target_state=deep?PM_SUSPEND_ON:PM_SUSPEND_TO_IDLE;
   assert(!brcmf_pcie_pm_prepare(&device));
-  assert(bus.wowl_deep_relay==(relay&&deep&&irq));
+  assert(!bus.wowl_deep_relay);
   brcmf_pcie_pm_complete(&device);assert(!bus.wowl_deep_relay && !devinfo.wowl_deep);cases++;
  }
  /* Not relayed: an armed MSI wake still refuses a deeper sleep. */
@@ -709,7 +709,7 @@ def main():
                                               'd3-absent-bar0', 'd3-isr-guard', 'd3-euclean-clear',
                                               's2idle-d0-absent-bar0', 's2idle-d0-cold-reprobe',
                                               's2idle-d0-allones-reprobe', 'wowl-deep-relay',
-                                              'wowl-deep-msi', 'wowl-deep-report'])
+                                              'wowl-deep-msi', 'wowl-deep-report', 'wowl-deep-arm'])
     args = parser.parse_args()
     sources = {name: (DRIVER / (name + '.c')).read_text()
                for name in ('cfg80211', 'core', 'pcie', 'msgbuf')}
@@ -759,6 +759,11 @@ def main():
     elif args.mutation == 'wowl-deep-msi':
         body = body.replace('if (devinfo->wowl_irq && devinfo->wowl_enabled &&\n\t    pm_suspend_target_state == PM_SUSPEND_TO_IDLE)',
                             'if (devinfo->wowl_irq && devinfo->wowl_enabled)')
+    elif args.mutation == 'wowl-deep-arm':
+        body = body.replace('bus->wowl_deep_relay = false;',
+                            'bus->wowl_deep_relay = devinfo->wowl_irq && device_may_wakeup(dev) &&\n'
+                            '\t\t\t       pm_suspend_target_state != PM_SUSPEND_TO_IDLE &&\n'
+                            '\t\t\t       apple_sleep_radio_wake_relayed();')
     elif args.mutation == 'wowl-deep-report':
         body = body.replace('\tdevinfo->wowl_deep = false;\n\tshared', '\tshared')
     elif args.mutation == 'd0-quiesce':
